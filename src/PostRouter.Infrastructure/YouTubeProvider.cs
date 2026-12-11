@@ -216,14 +216,18 @@ internal sealed class YouTubeApiClient(HttpClient httpClient, TimeProvider timeP
         string videoId,
         string desiredVisibility,
         YouTubeStatusSnapshot snapshot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset? publishAt = null)
     {
+        if (publishAt is not null && (desiredVisibility != "private" || publishAt <= timeProvider.GetUtcNow().AddMinutes(1)))
+            return new(false, false, "youtube_schedule_time_elapsed");
         var uri = new Uri("https://www.googleapis.com/youtube/v3/videos?part=status");
         using var request = Authorized(HttpMethod.Put, uri, accessToken);
         var status = new Dictionary<string, object?>
         {
             ["privacyStatus"] = desiredVisibility,
         };
+        if (publishAt is not null) status["publishAt"] = publishAt.Value.UtcDateTime;
         if (snapshot.Embeddable is not null) status["embeddable"] = snapshot.Embeddable.Value;
         if (snapshot.License is not null) status["license"] = snapshot.License;
         if (snapshot.PublicStatsViewable is not null) status["publicStatsViewable"] = snapshot.PublicStatsViewable.Value;
@@ -253,7 +257,8 @@ internal sealed class YouTubeApiClient(HttpClient httpClient, TimeProvider timeP
             {
                 var item = JsonSerializer.Deserialize<YouTubeVideoItem>(bytes);
                 if (item is null || !string.Equals(item.Id, videoId, StringComparison.Ordinal) || item.Status is null ||
-                    !string.Equals(item.Status.PrivacyStatus, desiredVisibility, StringComparison.Ordinal))
+                    !string.Equals(item.Status.PrivacyStatus, desiredVisibility, StringComparison.Ordinal) ||
+                    item.Status.PublishAt != publishAt)
                     return new(false, true, "youtube_publish_malformed_success");
                 return new(true, false, null);
             }
@@ -517,7 +522,8 @@ internal sealed record YouTubeStatusSnapshot(
     string? License,
     bool? PublicStatsViewable,
     bool? SelfDeclaredMadeForKids,
-    bool? ContainsSyntheticMedia);
+    bool? ContainsSyntheticMedia,
+    DateTimeOffset? PublishAt = null);
 internal sealed record YouTubeCheckpoint(
     int Version = 1,
     string? SessionUri = null,
@@ -527,7 +533,7 @@ internal sealed record YouTubeCheckpoint(
     string Stage = "new",
     YouTubeStatusSnapshot? Status = null,
     DateTimeOffset? StatusCheckedAt = null);
-internal sealed record YouTubeOptions(bool MadeForKids = false, bool? ContainsSyntheticMedia = null);
+internal sealed record YouTubeOptions(bool MadeForKids = false, bool? ContainsSyntheticMedia = null, DateTimeOffset? PublishAt = null);
 internal sealed record YouTubePlan(
     Guid AccountId,
     string Operation,
@@ -649,7 +655,9 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
             throw new NotSupportedException("YouTube visibility must be private, unlisted, or public.");
         if (!string.Equals(target.OptionsSchema, "youtube-options/v1", StringComparison.Ordinal) || target.OptionsVersion != 1)
             throw new ArgumentException("YouTube requires youtube-options/v1 options version 1.");
-        _ = ParseOptions(target.CanonicalOptionsJson);
+        var options = ParseOptions(target.CanonicalOptionsJson);
+        if (options.PublishAt is not null && target.Visibility != "public")
+            throw new ArgumentException("YouTube native scheduling requires a public target.");
     }
 
     public Task<ProviderStep> PlanNextStepAsync(ProviderPublication input, string? checkpoint, CancellationToken cancellationToken)
@@ -730,6 +738,17 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
         try
         {
             var observed = await client.GetVideoAsync(token.AccessToken, state.VideoId, cancellationToken).ConfigureAwait(false);
+            var publishAt = ParseOptions(input.Target.CanonicalOptionsJson).PublishAt;
+            if (publishAt is not null)
+            {
+                if (observed.Status.PrivacyStatus == "private" && observed.Status.PublishAt == publishAt)
+                    return new(StepOutcome.Completed, EffectCertainty.Confirmed, state.VideoId, Checkpoint: checkpoint,
+                        ObservedState: PublicationState.ScheduledRemote);
+                if (observed.Status.PrivacyStatus == "public" && publishAt <= timeProvider.GetUtcNow())
+                    return new(StepOutcome.Completed, EffectCertainty.Confirmed, state.VideoId, Checkpoint: checkpoint,
+                        ObservedState: PublicationState.Published);
+                return Reject("youtube_schedule_not_observed", FailureCategory.Provider, PublicationState.NeedsAttention);
+            }
             if (string.Equals(input.Target.Visibility, "private", StringComparison.Ordinal) &&
                 (observed.Status.PrivacyStatus is not "private" || observed.Status.PublishAt is not null))
                 return Reject("youtube_private_state_changed", FailureCategory.Provider, PublicationState.NeedsAttention);
@@ -860,11 +879,26 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
 
     private async Task<StepResult> PublishAsync(YouTubePlan plan, string token, CancellationToken cancellationToken)
     {
-        if (plan.Checkpoint.Status is null) return Reject("youtube_publish_snapshot_missing", FailureCategory.InvalidInput, PublicationState.NeedsAttention);
-        var result = await client.UpdateVisibilityAsync(token, plan.Checkpoint.VideoId!, plan.Visibility, plan.Checkpoint.Status, cancellationToken).ConfigureAwait(false);
+        if (plan.Checkpoint.Status is not { } status)
+            return Reject("youtube_publish_snapshot_missing", FailureCategory.InvalidInput, PublicationState.NeedsAttention);
+        var scheduledAt = plan.Options.PublishAt;
+        if (status.PublishAt is not null)
+        {
+            if (scheduledAt is not null && status.PrivacyStatus == "private" && status.PublishAt == scheduledAt)
+                return new(StepOutcome.Completed, EffectCertainty.Confirmed, plan.Checkpoint.VideoId,
+                    Checkpoint: JsonSerializer.Serialize(plan.Checkpoint), ObservedState: PublicationState.ScheduledRemote);
+            return Reject("youtube_native_schedule_present", FailureCategory.Provider, PublicationState.NeedsAttention);
+        }
+        if (scheduledAt is not null && (plan.Visibility != "public" || status.PrivacyStatus != "private"))
+            return Reject("youtube_schedule_requires_private_video", FailureCategory.Provider, PublicationState.NeedsAttention);
+        if (scheduledAt is not null && scheduledAt <= timeProvider.GetUtcNow().AddMinutes(1))
+            return Reject("youtube_schedule_time_elapsed", FailureCategory.InvalidInput, PublicationState.NeedsAttention);
+        var result = await client.UpdateVisibilityAsync(token, plan.Checkpoint.VideoId!,
+            scheduledAt is null ? plan.Visibility : "private", status, cancellationToken, scheduledAt).ConfigureAwait(false);
         if (result.Success)
             return new(StepOutcome.Completed, EffectCertainty.Confirmed, plan.Checkpoint.VideoId,
-                Checkpoint: JsonSerializer.Serialize(plan.Checkpoint), ObservedState: PublicationState.Published);
+                Checkpoint: JsonSerializer.Serialize(plan.Checkpoint),
+                ObservedState: scheduledAt is null ? PublicationState.Published : PublicationState.ScheduledRemote);
         if (result.Ambiguous)
             return new(StepOutcome.Ambiguous, EffectCertainty.Ambiguous, Checkpoint: JsonSerializer.Serialize(plan.Checkpoint),
                 SafeError: result.SafeError, FailureCategory: FailureCategory.Unknown);
@@ -910,6 +944,7 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
                 throw new ArgumentException("YouTube options must be a JSON object.");
             var madeForKids = false;
             bool? containsSyntheticMedia = null;
+            DateTimeOffset? publishAt = null;
             foreach (var property in options.RootElement.EnumerateObject())
             {
                 switch (property.Name)
@@ -924,6 +959,13 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
                             throw new ArgumentException("YouTube containsSyntheticMedia must be boolean.");
                         containsSyntheticMedia = property.Value.GetBoolean();
                         break;
+                    case "publishAt":
+                        if (property.Value.ValueKind != JsonValueKind.String || !property.Value.TryGetDateTimeOffset(out var parsed) ||
+                            !property.Value.GetString()!.EndsWith('Z') && !property.Value.GetString()!.Contains('+') &&
+                            property.Value.GetString()!.LastIndexOf('-') <= 10)
+                            throw new ArgumentException("YouTube publishAt must be an ISO 8601 timestamp with an offset.");
+                        publishAt = parsed.ToUniversalTime();
+                        break;
                     case "uploadNoticeAcknowledged":
                         if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                             throw new ArgumentException("YouTube uploadNoticeAcknowledged must be boolean.");
@@ -932,7 +974,7 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
                         throw new ArgumentException($"Unknown YouTube option '{property.Name}'.");
                 }
             }
-            return new(madeForKids, containsSyntheticMedia);
+            return new(madeForKids, containsSyntheticMedia, publishAt);
         }
         catch (JsonException ex)
         {
@@ -953,7 +995,7 @@ internal sealed class YouTubeProviderAdapter(AuthCoordinator auth, YouTubeApiCli
 
     private static YouTubeStatusSnapshot Snapshot(YouTubeVideoStatus status) => new(
         status.PrivacyStatus ?? "private", status.Embeddable, status.License, status.PublicStatsViewable,
-        status.SelfDeclaredMadeForKids, status.ContainsSyntheticMedia);
+        status.SelfDeclaredMadeForKids, status.ContainsSyntheticMedia, status.PublishAt);
 
     private StepResult Continue(
         YouTubeCheckpoint checkpoint,

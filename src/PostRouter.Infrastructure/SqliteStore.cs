@@ -223,9 +223,10 @@ FROM publications p JOIN schedules s ON s.id=p.schedule_id
         var retrySafe = reader.GetInt64(24) != 0 && summary.RemoteId is null;
         FailureCategory? normalizedError = reader.IsDBNull(25) ? null : Enum.Parse<FailureCategory>(reader.GetString(25));
         return new(summary, text, visibility, optionsSchema, submitted, confirmed, providerError,
-            normalizedError, reconcileQueued, PublicationStateMachine.CanCancel(summary.PublicationState),
+            normalizedError, reconcileQueued, PublicationStateMachine.CanCancel(summary.PublicationState) &&
+                !(summary.Provider == "youtube" && summary.PublicationState == PublicationState.ScheduledRemote),
             PublicationStateMachine.CanRetry(summary.PublicationState) && retrySafe,
-            PublicationStateMachine.CanReconcile(summary.PublicationState));
+            PublicationStateMachine.CanReconcile(summary.PublicationState), NullableAt(reader, 26));
     }
 
     public async Task<bool> RequestRetryAsync(Guid publicationId, DateTimeOffset now, CancellationToken cancellationToken = default)
@@ -301,6 +302,7 @@ SET state=CASE
 END,
 safe_error='cancel_requested',generation=generation+1
 WHERE post_id=$post AND state IN ('Pending','Preparing','Ready','Publishing','Processing','ScheduledRemote','AwaitingUser','NeedsAttention')
+  AND NOT (provider_key='youtube' AND state='ScheduledRemote')
 """, cancellationToken, ("$post", Id(postId)));
         await SqliteDatabase.ExecuteAsync(connection, transaction, """
 UPDATE jobs SET state='Cancelled',generation=generation+1
@@ -384,7 +386,7 @@ WHERE j.state='Queued' AND j.due_at<=$now
   AND account.status IN ('Ready','Connected')
   AND ((j.kind='Publish' AND p.state IN ('Pending','Preparing','Ready','Publishing'))
     OR (j.kind='Poll' AND p.state='Processing')
-    OR (j.kind='Reconcile' AND p.state IN ('Unknown','Processing','CancelRequested')))
+    OR (j.kind='Reconcile' AND p.state IN ('Unknown','Processing','CancelRequested','ScheduledRemote')))
   AND NOT EXISTS (
     SELECT 1 FROM jobs active JOIN publications active_p ON active_p.id=active.publication_id
     WHERE active.state='Claimed' AND active_p.account_id=p.account_id AND active_p.provider_key=p.provider_key)
@@ -964,7 +966,8 @@ SELECT p.post_id,p.id,p.provider_key,p.account_id,a.alias,
       AND attempt.started_at=(SELECT MAX(last_attempt.started_at) FROM attempts last_attempt JOIN jobs last_job ON last_job.id=last_attempt.job_id WHERE last_job.publication_id=p.id AND last_job.kind='Publish'))
    AND NOT EXISTS(SELECT 1 FROM attempts ambiguous JOIN jobs ambiguous_job ON ambiguous_job.id=ambiguous.job_id
      WHERE ambiguous_job.publication_id=p.id AND ambiguous_job.kind='Publish' AND ambiguous.effect_certainty='Ambiguous')),
-  COALESCE(p.failure_category,(SELECT category_attempt.failure_category FROM attempts category_attempt JOIN jobs category_job ON category_job.id=category_attempt.job_id WHERE category_job.publication_id=p.id ORDER BY category_attempt.started_at DESC LIMIT 1))
+  COALESCE(p.failure_category,(SELECT category_attempt.failure_category FROM attempts category_attempt JOIN jobs category_job ON category_job.id=category_attempt.job_id WHERE category_job.publication_id=p.id ORDER BY category_attempt.started_at DESC LIMIT 1)),
+  CASE WHEN p.provider_key='youtube' THEN json_extract(t.options_json,'$.publishAt') END
 FROM publications p
 JOIN posts post ON post.id=p.post_id
 JOIN contents content ON content.id=post.content_id

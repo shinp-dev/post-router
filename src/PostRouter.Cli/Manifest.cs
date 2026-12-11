@@ -40,7 +40,13 @@ internal static class ManifestReader
                 throw new InvalidDataException("Supported manifest providers are x, youtube, and the test-only fake provider.");
             if (provider == "fake" && !fakeEnabled) throw new InvalidDataException("The fake provider requires POST_ROUTER_PROFILE=test.");
             if (target.Options is { ValueKind: not JsonValueKind.Object }) throw new InvalidDataException("Target options must be a JSON object.");
-            if (provider == "youtube") ValidateYouTubeOptions(target.Options);
+            if (provider == "youtube")
+            {
+                var nativeAt = ValidateYouTubeOptions(target.Options);
+                if (nativeAt is not null &&
+                    (target.Visibility != "public" || manifest.Schedule is not null || nativeAt <= timeProvider.GetUtcNow().AddMinutes(5)))
+                    throw new InvalidDataException("YouTube options.publishAt needs public visibility, no local schedule, and a time more than five minutes in the future.");
+            }
             _ = ParseApprovalPolicy(target.ApprovalPolicy);
         }
         if (manifest.Targets.Any(target => string.Equals(target.Provider, "youtube", StringComparison.OrdinalIgnoreCase)))
@@ -83,12 +89,13 @@ internal static class ManifestReader
         return new(manifest.ClientRequestId, new Content(Guid.NewGuid(), kind, manifest.Content.Text, manifest.Content.Title, media), targets, schedule);
     }
 
-    private static void ValidateYouTubeOptions(JsonElement? value)
+    private static DateTimeOffset? ValidateYouTubeOptions(JsonElement? value)
     {
         if (value is null || value.Value.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("YouTube targets require an options object.");
         bool? madeForKids = null;
         bool? uploadNoticeAcknowledged = null;
+        DateTimeOffset? publishAt = null;
         foreach (var property in value.Value.EnumerateObject())
         {
             switch (property.Name)
@@ -101,6 +108,13 @@ internal static class ManifestReader
                 case "containsSyntheticMedia":
                     if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                         throw new InvalidDataException("YouTube target.options.containsSyntheticMedia must be boolean.");
+                    break;
+                case "publishAt":
+                    if (property.Value.ValueKind != JsonValueKind.String || !property.Value.TryGetDateTimeOffset(out var parsed) ||
+                        !property.Value.GetString()!.EndsWith('Z') && !property.Value.GetString()!.Contains('+') &&
+                        property.Value.GetString()!.LastIndexOf('-') <= 10)
+                        throw new InvalidDataException("YouTube target.options.publishAt must carry an explicit ISO 8601 offset.");
+                    publishAt = parsed;
                     break;
                 case "uploadNoticeAcknowledged":
                     if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -115,6 +129,7 @@ internal static class ManifestReader
             throw new InvalidDataException("YouTube target.options.madeForKids must be explicitly true or false.");
         if (uploadNoticeAcknowledged != true)
             throw new InvalidDataException("YouTube target.options.uploadNoticeAcknowledged must be true after reviewing the YouTube upload notice and Terms of Service.");
+        return publishAt;
     }
 
     private static void WriteYouTubeUploadNotice()

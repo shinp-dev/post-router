@@ -488,7 +488,82 @@ public sealed class YouTubeProviderTests
         await setup.Worker.DisposeAsync();
     }
 
-    private static async Task<YouTubeSetup> BuildAsync(TestContext context, HttpClient http)
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Native_schedule_uploads_early_and_never_publishes_directly(bool loseReply, bool expire)
+    {
+        await using var context = await TestContext.CreateAsync();
+        var media = await VideoAsync(context, "native.mp4");
+        var at = context.Time.GetUtcNow().AddMinutes(25);
+        var updateCount = 0;
+        const string id = "native-schedule-video";
+        using var http = Client(async (request, _, token) =>
+        {
+            if (request.Method == HttpMethod.Post)
+            {
+                Assert.Equal("private", JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token)).RootElement.GetProperty("status").GetProperty("privacyStatus").GetString());
+                var response = Json(HttpStatusCode.OK, "{}");
+                response.Headers.Location = new Uri("https://www.googleapis.com/upload/youtube/v3/videos?upload_id=native");
+                return response;
+            }
+            if (request.Method == HttpMethod.Put && request.RequestUri!.Query.Contains("upload_id=", StringComparison.Ordinal))
+            {
+                if (request.Content?.Headers.ContentRange?.From is null) return Json((HttpStatusCode)308, "{}");
+                return Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { id }));
+            }
+            if (request.Method == HttpMethod.Get)
+                return updateCount == 0 ? Processed(id, "private") :
+                    context.Time.GetUtcNow() >= at ? Processed(id, "public") :
+                    Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { items = new[] { new { id, status = new { privacyStatus = "private", publishAt = at, uploadStatus = "processed" }, processingDetails = new { processingStatus = "succeeded" } } } }));
+            Assert.Equal(HttpMethod.Put, request.Method);
+            updateCount++;
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal(id, body.RootElement.GetProperty("id").GetString());
+            var status = body.RootElement.GetProperty("status");
+            Assert.Equal("private", status.GetProperty("privacyStatus").GetString());
+            Assert.Equal(at, status.GetProperty("publishAt").GetDateTimeOffset());
+            Assert.True(status.GetProperty("embeddable").GetBoolean());
+            if (loseReply) throw new HttpRequestException("response lost");
+            return Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { id, status = new { privacyStatus = "private", publishAt = at } }));
+        });
+        var setup = await BuildAsync(context, http, wrapped: true);
+        var asset = Intent(context, setup.Account.AccountId, "fixture", media.Path, media.Bytes).Content.MediaAssets[0];
+        var queued = await setup.Operations.EnqueueVideoAsync(new(setup.Account.AccountId,
+            "Scheduled video", "Description", asset, false, false, "scheduled", true, "gui-scheduled", at));
+        var idForStatus = Assert.Single(queued.PublicationIds);
+        for (int i = 0; i < 3; i++) Assert.Equal(1, await setup.Worker.RunOnceAsync());
+        Assert.Equal(0, updateCount);
+        if (expire) context.Time.Advance(TimeSpan.FromMinutes(26));
+        Assert.Equal(1, await setup.Worker.RunOnceAsync());
+        if (expire)
+        {
+            // The expired readiness snapshot is refreshed before attempting to register.
+            Assert.Equal(1, await setup.Worker.RunOnceAsync());
+            Assert.Equal(0, updateCount);
+            Assert.Equal("youtube_schedule_time_elapsed", Assert.Single((await setup.Posts.GetAsync(queued.PostId))!.Publications).SafeError);
+        }
+        else
+        {
+            if (loseReply)
+            {
+                Assert.Equal(PublicationState.Unknown, Assert.Single((await setup.Posts.GetAsync(queued.PostId))!.Publications).State);
+                Assert.Equal(1, await setup.Worker.RunOnceAsync());
+            }
+            Assert.Equal(1, updateCount);
+            Assert.Equal(PublicationState.ScheduledRemote, Assert.Single((await setup.Posts.GetAsync(queued.PostId))!.Publications).State);
+            Assert.Equal(0, await setup.Operations.CancelAsync(queued.PostId));
+            context.Time.Advance(TimeSpan.FromMinutes(26));
+            await setup.Operations.ReconcileAsync(idForStatus);
+            Assert.Equal(1, await setup.Worker.RunOnceAsync());
+            Assert.Equal(PublicationState.Published, Assert.Single((await setup.Posts.GetAsync(queued.PostId))!.Publications).State);
+            Assert.Equal(1, updateCount);
+        }
+        await setup.Worker.DisposeAsync();
+    }
+
+    private static async Task<YouTubeSetup> BuildAsync(TestContext context, HttpClient http, bool wrapped = false)
     {
         var client = new YouTubeApiClient(http, context.Time);
         var authProvider = new YouTubeAuthProvider(client, context.Time);
@@ -496,7 +571,7 @@ public sealed class YouTubeProviderTests
             new FileAuthGrantLockFactory(Path.Combine(context.Directory, "youtube-auth-locks")), context.Gate, [authProvider], context.Time);
         var account = await SaveConnectionAsync(context);
         var adapter = new YouTubeProviderAdapter(auth, client, context.Time);
-        var registry = new ProviderRegistry([adapter]);
+        var registry = new ProviderRegistry([wrapped ? new YouTubeResumeSafeAdapter(adapter, context.Time, auth, client) : adapter]);
         var applicationStore = new ApprovalAwarePostRouterStore(context.Store, context.Approvals, context.Time);
         var posts = new PostService(applicationStore, context.Gate, registry, context.Time);
         var worker = new WorkerService(applicationStore, registry,
