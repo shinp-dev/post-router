@@ -9,13 +9,13 @@ public static class PublicationStateMachine
             [PublicationState.Preparing] = [PublicationState.Ready, PublicationState.AwaitingApproval, PublicationState.Processing, PublicationState.Unknown, PublicationState.Failed, PublicationState.NeedsAttention, PublicationState.CancelRequested],
             [PublicationState.Ready] = [PublicationState.AwaitingApproval, PublicationState.Publishing, PublicationState.Processing, PublicationState.ScheduledRemote, PublicationState.CancelRequested, PublicationState.Expired, PublicationState.Failed, PublicationState.NeedsAttention],
             [PublicationState.AwaitingApproval] = [PublicationState.Ready, PublicationState.CancelRequested, PublicationState.Cancelled, PublicationState.NeedsAttention],
-            [PublicationState.Publishing] = [PublicationState.Processing, PublicationState.Published, PublicationState.Unknown, PublicationState.Failed, PublicationState.NeedsAttention, PublicationState.CancelRequested],
+            [PublicationState.Publishing] = [PublicationState.Processing, PublicationState.ScheduledRemote, PublicationState.Published, PublicationState.Unknown, PublicationState.Failed, PublicationState.NeedsAttention, PublicationState.CancelRequested],
             [PublicationState.Processing] = [PublicationState.Ready, PublicationState.Published, PublicationState.Failed, PublicationState.Unknown, PublicationState.NeedsAttention, PublicationState.CancelRequested],
             [PublicationState.ScheduledRemote] = [PublicationState.Published, PublicationState.Unknown, PublicationState.NeedsAttention, PublicationState.CancelRequested],
-            [PublicationState.Unknown] = [PublicationState.Processing, PublicationState.Published, PublicationState.NeedsAttention, PublicationState.Failed],
+            [PublicationState.Unknown] = [PublicationState.Processing, PublicationState.ScheduledRemote, PublicationState.Published, PublicationState.NeedsAttention, PublicationState.Failed],
             [PublicationState.AwaitingUser] = [PublicationState.Published, PublicationState.CancelRequested, PublicationState.NeedsAttention],
             [PublicationState.NeedsAttention] = [PublicationState.Published, PublicationState.Failed, PublicationState.CancelRequested],
-            [PublicationState.CancelRequested] = [PublicationState.Cancelled, PublicationState.Published, PublicationState.Unknown, PublicationState.NeedsAttention],
+            [PublicationState.CancelRequested] = [PublicationState.Cancelled, PublicationState.ScheduledRemote, PublicationState.Published, PublicationState.Unknown, PublicationState.NeedsAttention],
             [PublicationState.Failed] = [PublicationState.Pending],
         };
 
@@ -37,5 +37,5 @@ public static class PublicationStateMachine
         state == PublicationState.NeedsAttention && CanTransition(state, PublicationState.Failed);
 
     public static bool CanReconcile(PublicationState state) =>
-        state is PublicationState.Unknown or PublicationState.Processing or PublicationState.CancelRequested;
+        state is PublicationState.Unknown or PublicationState.Processing or PublicationState.CancelRequested or PublicationState.ScheduledRemote;
 }

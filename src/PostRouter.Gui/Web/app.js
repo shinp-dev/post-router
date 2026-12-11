@@ -171,6 +171,13 @@ function updateClientSecretField() {
   if (!enabled) byId("client-secret-file").value = "";
 }
 
+function updateYouTubeSchedule(video) {
+  const scheduled = video && byId("post-visibility").value === "scheduled";
+  byId("youtube-schedule-field").hidden = !scheduled;
+  byId("youtube-post-at").required = scheduled;
+}
+byId("post-visibility").addEventListener("change", () => updateYouTubeSchedule(!byId("visibility-field").hidden));
+
 function updatePostCapability() {
   const account = accounts.find(item => item.accountId === byId("post-account").value);
   const capability = providers.find(item => item.providerKey === account?.provider);
@@ -191,6 +198,7 @@ function updatePostCapability() {
     byId("post-made-for-kids").value = "";
     byId("post-upload-notice").checked = false;
   }
+  updateYouTubeSchedule(video);
   byId("schedule-toggle").hidden = video;
   if (video) { byId("schedule-enabled").checked = false; byId("schedule-field").hidden = true; byId("post-at").required = false; }
 }
@@ -255,13 +263,15 @@ async function openDetail(id) {
     const content = byId("detail-content"); content.replaceChildren();
     if (detail.summary.publicationState === "Unknown") addAlert(content, "投稿された可能性があります。自動再投稿は行われず、照合でも確定できない場合があります。", false);
     if (detail.summary.publicationState === "AwaitingApproval") addAlert(content, "公開前で停止しています。内容と公開先を確認してから承認してください。", false);
+    if (detail.summary.provider === "youtube" && detail.summary.publicationState === "ScheduledRemote")
+      addAlert(content, "YouTubeに予約登録済みです。変更・取り消しはYouTube Studioで行ってください。", false);
     const text = document.createElement("p"); text.className = "full-text"; text.textContent = detail.text || "";
     const dl = document.createElement("dl");
     addDefinition(dl, "Provider / Account", `${detail.summary.provider} / ${detail.summary.accountAlias}`);
     addDefinition(dl, "Publication", detail.summary.publicationState);
     addDefinition(dl, "Approval", approval.policy === "RequireApproval" ? (approval.approved ? "Approved" : "Required") : "Automatic");
     addDefinition(dl, "Queue", detail.summary.jobState ? `${detail.summary.jobKind} / ${detail.summary.jobState}` : "—");
-    addDefinition(dl, "Scheduled", formatTime(detail.summary.dueAt)); addDefinition(dl, "実行ステップ数", detail.summary.attemptCount);
+    addDefinition(dl, detail.nativePublishAt ? "YouTube公開日時" : "Scheduled", formatTime(detail.nativePublishAt || detail.summary.dueAt)); addDefinition(dl, "実行ステップ数", detail.summary.attemptCount);
     addDefinition(dl, "Remote ID", detail.summary.remoteId || "—"); addDefinition(dl, "Provider error", detail.providerError || "—");
     addDefinition(dl, "Normalized error", detail.normalizedError || "—"); addDefinition(dl, "Reconcile queued", detail.reconcileQueued ? "Yes" : "No");
     addDefinition(dl, "Created", formatTime(detail.summary.createdAt)); addDefinition(dl, "Submitted", formatTime(detail.firstSubmittedAt));
@@ -444,13 +454,22 @@ byId("post-form").addEventListener("submit", async event => {
       if (!byId("post-title").value.trim()) throw new Error("タイトルを入力してください。");
       if (byId("post-made-for-kids").value === "") throw new Error("Made for Kidsを選択してください。");
       if (!byId("post-upload-notice").checked) throw new Error("YouTube upload noticeを確認してください。");
-      if (byId("post-visibility").value !== "private") throw new Error("非公開のみ選択できます。");
+      const visibility = byId("post-visibility").value;
+      let youtubePublishAt = null;
+      if (visibility === "scheduled") {
+        const wanted = new Date(byId("youtube-post-at").value);
+        if (!Number.isFinite(wanted.getTime()) || wanted.getTime() <= Date.now() + 300000)
+          throw new Error("公開日時は5分より先を指定してください。");
+        youtubePublishAt = wanted.toISOString();
+        if (!confirm(`「${account.alias}」で ${wanted.toLocaleString()} に公開予約しますか？`)) return;
+      }
       const body = new FormData();
       body.set("accountId", byId("post-account").value); body.set("clientRequestId", pendingRequestId);
       body.set("title", byId("post-title").value); body.set("description", byId("post-description").value);
       body.set("madeForKids", byId("post-made-for-kids").value);
       body.set("containsSyntheticMedia", String(byId("post-synthetic").checked));
-      body.set("uploadNoticeAcknowledged", "true"); body.set("visibility", "private"); body.set("video", file);
+      body.set("uploadNoticeAcknowledged", "true"); body.set("visibility", visibility); body.set("video", file);
+      if (youtubePublishAt) body.set("youtubePublishAt", youtubePublishAt);
       result = await request("/api/posts/video", { method: "POST", body });
     } else if (images.length) {
       if (images.length > 4 || images.some(file => file.size > 5 * 1024 * 1024 || file.type !== "image/jpeg")) throw new Error("JPEG画像は最大4枚、各5 MBまでです。");
@@ -465,6 +484,7 @@ byId("post-form").addEventListener("submit", async event => {
     byId("post-images").value = ""; byId("post-video").value = "";
     byId("post-title").value = ""; byId("post-description").value = "";
     byId("post-made-for-kids").value = ""; byId("post-synthetic").checked = false;
+    byId("post-visibility").value = "private"; byId("youtube-post-at").value = ""; updateYouTubeSchedule(false);
     byId("post-upload-notice").checked = false;
     showNotice(`Queueへ登録しました: ${result.postId}`); showView("publications"); await refreshAll();
   } catch (error) { showNotice(error.message, true); }

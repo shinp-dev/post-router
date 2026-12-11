@@ -271,7 +271,7 @@ internal sealed class YouTubeResumeSafeAdapter : IProviderAdapter
         if (!TryReadyCheckpoint(refreshed, out var checkpoint)) return refreshed;
 
         var currentVisibility = checkpoint.Status!.PrivacyStatus;
-        if (string.Equals(currentVisibility, plan.Visibility, StringComparison.Ordinal))
+        if (plan.Options.PublishAt is null && string.Equals(currentVisibility, plan.Visibility, StringComparison.Ordinal))
             return new(StepOutcome.Completed, EffectCertainty.Confirmed, checkpoint.VideoId,
                 Checkpoint: refreshed.Checkpoint, ObservedState: PublicationState.Published);
 
@@ -328,7 +328,8 @@ internal sealed class YouTubeResumeSafeAdapter : IProviderAdapter
                     ObservedState: PublicationState.NeedsAttention, FailureCategory: FailureCategory.Provider);
         }
 
-        if (observed.Status.PublishAt is not null)
+        if (observed.Status.PublishAt is not null &&
+            (plan.Options.PublishAt is null || observed.Status.PublishAt != plan.Options.PublishAt))
             return new(StepOutcome.Rejected, EffectCertainty.NoSideEffect,
                 Checkpoint: JsonSerializer.Serialize(plan.Checkpoint),
                 SafeError: "youtube_native_schedule_present",
@@ -350,7 +351,7 @@ internal sealed class YouTubeResumeSafeAdapter : IProviderAdapter
             observed.Status.License,
             observed.Status.PublicStatsViewable,
             observed.Status.SelfDeclaredMadeForKids,
-            observed.Status.ContainsSyntheticMedia);
+            observed.Status.ContainsSyntheticMedia, observed.Status.PublishAt);
         var ready = plan.Checkpoint with
         {
             Stage = "ready",

@@ -328,6 +328,16 @@ public static class GuiApplication
             if (!bool.TryParse(form["containsSyntheticMedia"], out var synthetic)) throw new ArgumentException("Synthetic media selection is invalid.");
             if (!bool.TryParse(form["uploadNoticeAcknowledged"], out var acknowledged) || !acknowledged)
                 throw new ArgumentException("YouTube upload notice must be acknowledged.");
+            DateTimeOffset? youtubePublishAt = null;
+            var rawPublishAt = form["youtubePublishAt"].ToString();
+            if (rawPublishAt.Length > 0)
+            {
+                if (!DateTimeOffset.TryParseExact(rawPublishAt, "yyyy-MM-dd'T'HH:mm:ss.fff'Z'",
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed))
+                    throw new ArgumentException("YouTube publication time must be UTC.");
+                youtubePublishAt = parsed.ToUniversalTime();
+            }
             var file = form.Files[0];
             if (file.Length is <= 0 or > MaximumVideoBytes) throw new ArgumentException("Video size is outside the supported range.");
             var incoming = Path.Combine(runtime.DataDirectory, "incoming");
@@ -342,7 +352,7 @@ public static class GuiApplication
                 return Results.Json(await runtime.Operations.EnqueueVideoAsync(new(
                     accountId, form["title"].ToString(), form["description"].ToString(), asset,
                     madeForKids, synthetic, form["visibility"].ToString(), acknowledged,
-                    form["clientRequestId"].ToString()), token).ConfigureAwait(false));
+                    form["clientRequestId"].ToString(), youtubePublishAt), token).ConfigureAwait(false));
             }
             finally { try { File.Delete(path); } catch (IOException) { } }
         });

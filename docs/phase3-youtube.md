@@ -1,6 +1,13 @@
 # Phase 3 — YouTube video adapter
 
-確認日: 2026-09-16。
+Phase 3Aの設計時点: 2026-09-16。以下の旧制約・GUI記述に対する現在の差分は次項を参照。
+
+## 現在の予約公開
+
+- [2026-11-02のYouTube API変更](https://developers.google.com/youtube/data/revision_history)で、未監査プロジェクトからのアップロードを非公開に限定する制約が撤廃された。
+- 初期値は非公開。予約を明示すると、workerは先に非公開アップロードを行う。処理成功後に `MayPublish` として同じvideo IDへ `status.privacyStatus=private` と `status.publishAt` を送る。指定時刻に公開するのはYouTubeで、ローカルworkerは公開操作を再実行しない。
+- 登録が確認されたら `ScheduledRemote`。時刻は投稿詳細に表示する。登録後の変更・取消はStudioで行う。公開状態は読み取りのReconcileで照合できる。
+- 意図しない既存の予約、非公開以外の状態、時刻まで1分を切った場合は上書き・即時公開しない。不明応答は同じIDで照合する。実アカウントの受入試験は別途必要。
 
 ## 目的
 

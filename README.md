@@ -41,7 +41,15 @@ YouTube Desktop OAuthでは、Googleが発行したclient secretを必要とす�
 
 Instagram API with Instagram Loginの接続はGUIの「アカウント」画面、または`pub account instagram`から設定する。App Secretはファイル・標準入力・非表示プロンプトから暗号化vaultに登録する。外部HTTPS callbackは既存Cloudflare Tunnelから`127.0.0.1:8765`へ転送する。今回Instagram投稿機能はない。設定とlive acceptanceは[Instagram OAuth](docs/instagram-oauth.md)を参照。
 
-GUIから非公開YouTube動画を投稿するには、`pub gui`で接続済みYouTubeアカウントを選び、MP4、タイトル、Made for Kidsの明示選択、upload noticeの確認を入力してQueueへ登録する。説明と合成・改変メディアの指定もできる。公開設定は現在GUIでprivateに固定される。別processの`pub worker once`または`pub worker run`がuploadとprocessing確認を進める。upload完了時からvideo IDが`pub post status <post-id>`とGUI詳細に表示され、remoteのprivate状態を再確認した後にPost Router側も`Published`になる。
+### YouTubeへの接続と予約公開
+
+1. 既に接続済みなら、Windowsの同じユーザーで `pub account list` を実行し、YouTubeの接続先とチャンネル名を確認する。
+2. 未接続なら、[Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com)で **YouTube Data API v3** を有効にして、OAuthクライアントを「デスクトップ アプリ」で作成する。OAuthの公開ステータスがテストの場合は、対象のGoogleアカウントをテストユーザーに登録する。
+3. Windowsで `pub gui` →「アカウント」→ YouTube。クライアントIDと、求められる場合はダウンロードしたOAuth JSONを入力・選択し、ブラウザーで本人が対象チャンネルを選んで許可する。認証ファイル・パスワードをチャットやGitHubに貼らない。接続情報はそのWindowsユーザーの暗号化vaultに保存される。
+4. 投稿画面でYouTubeチャンネル、MP4、タイトル、Made for Kids、アップロード注意事項を確認。初期値は **非公開**。「YouTubeで予約公開」を選んだときだけ、PCの現地時刻で公開日時を指定する（5分より先）。
+5. 別プロセスの `pub worker run` で非公開アップロード → 処理完了確認 → YouTube側に公開日時を登録する。`ScheduledRemote` は予約登録済み（公開済みではない）。登録後はPC停止可。日時変更や取消はYouTube Studio、公開済みかの確認はStudioまたはPost Routerの `Reconcile`（読み取りのみ）。
+
+処理が長引き公開時刻の1分前を過ぎた場合は、即時公開には切り替えず停止する。登録結果が不明なら既存の動画IDで照合し、再投稿しない。CLIで使うには、マニフェストのYouTubeターゲットを `visibility: "public"` にし、`options.publishAt` にオフセット付きISO 8601日時を指定する。ローカルの `schedule` は併用しない。
 
 明示的にstageしたローカル素材を、一時的なpublic HTTPS URLとして渡す汎用部品を用意している。**staged mediaは削除するまでpublicになる。** GitHub stagingのローカル素材コピーはStaged/Pending到達後に削除し、recoverはmetadataだけで照会する。remote asset削除確定後はoperation metadataも削除し、Deleted履歴は残さない。GitHub Release Assetを使う実装と、期限・復旧・削除の境界は[Temporary public media host](docs/temporary-public-media-host.md)を参照。GUIの「設定」画面とCLIの`pub media`で公開先・PATの登録、stage、read-onlyのrecover、remote assetのdeleteができる。GUIの接続確認結果は設定画面のボタン横に表示される。投稿Adapterには接続していない。
 
@@ -55,7 +63,7 @@ C# / .NET 10 LTS、System.CommandLine、SQLiteを採用する。1つの実行フ
 
 4媒体を設計対象とするが、**4媒体すべてへの私用CLIによる無人公開投稿は、現行の公式API条件ではMVPとして約束できない。** TikTok Direct Postには私用アップロードツールを不適切とする規定がある。審査に出せば必ず解決する問題として扱わない。[TikTok公式ガイドライン](https://developers.tiktok.com/doc/content-sharing-guidelines)
 
-実用MVPはX、監査承認後のYouTube、ProfessionalアカウントのInstagramを順に実現する。TikTokは能力・認証・結果回収の設計を用意し、Direct Postはpolicy-blockedとする。Display APIや手動完了型Uploadも、それぞれ利用目的と審査の確認が必要。
+実用MVPはX、YouTube、ProfessionalアカウントのInstagramを順に実現する。YouTubeの未監査APIプロジェクトに対する非公開制限は[2026-11-02に撤廃](https://developers.google.com/youtube/data/revision_history)された。TikTokは能力・認証・結果回収の設計を用意し、Direct Postはpolicy-blockedとする。Display APIや手動完了型Uploadも、それぞれ利用目的と審査の確認が必要。
 
 ## 将来の本番利用例
 
@@ -74,9 +82,9 @@ pub stats show --post <post-id> --layout provider-columns
 pub doctor --online --json
 ```
 
-Xのtext-onlyとJPEG画像（1〜4枚）以外は今後の目標UXであり、まだ実行できない。本番用 `release.json` の仕様は[CLI仕様](docs/cli.md)を参照。`targets.json` にはYouTubeの子ども向け設定など、媒体固有の意味を持つ設定を記述する。全対象の必須設定・能力検証を通ってからqueueへ登録する。text-onlyを4媒体へ指定すると非対応対象を示して全体を拒否する。勝手な画像化・動画化・本文切り詰めはしない。
+この節の簡易フラグは将来のUXを含む。YouTube動画は上のGUI、またはマニフェストを使う。本番用 `release.json` の仕様は[CLI仕様](docs/cli.md)を参照。`targets.json` にはYouTubeの子ども向け設定など、媒体固有の意味を持つ設定を記述する。全対象の必須設定・能力検証を通ってからqueueへ登録する。text-onlyを4媒体へ指定すると非対応対象を示して全体を拒否する。勝手な画像化・動画化・本文切り詰めはしない。
 
-`--at` は希望公開時刻。YouTubeは事前アップロード後のnative予約、X/Instagramはローカル実行を使う。厳密な同時公開、電源OFF中のローカル投稿、ネットワーク越しのexactly-onceは保証しない。成否不明時は照合を優先し、自動再投稿しない。
+`--at` はローカルworkerの実行時刻。YouTubeへ事前アップロードして予約するには、上記のGUIまたは `options.publishAt` を使う。厳密な同時公開、電源OFF中のローカル投稿、ネットワーク越しのexactly-onceは保証しない。成否不明時は照合を優先し、自動再投稿しない。
 
 ## 責務
 

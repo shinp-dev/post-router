@@ -575,8 +575,37 @@ JOIN targets target ON target.post_id=post.id WHERE post.id=$id
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
     }
 
+    [Fact]
+    public async Task YouTube_video_form_accepts_native_schedule_and_keeps_upload_immediate()
+    {
+        await using var setup = await GuiTestSetup.CreateAsync();
+        var blob = await setup.Runtime.Store.PutAsync("auth-token", JsonSerializer.SerializeToUtf8Bytes(
+            new TokenMaterial("access", "refresh", DateTimeOffset.UtcNow.AddHours(1))));
+        var account = await setup.Runtime.Store.SaveConnectedAccountAsync(new(
+            "youtube", "youtube-main", "channel-123", "Channel Name", "desktop-client",
+            "https://www.googleapis.com/auth/youtube.force-ssl", DateTimeOffset.UtcNow.AddHours(1), blob));
+        await setup.StartGuiAsync();
+        var html = await setup.Client.GetStringAsync("/");
+        Assert.Contains("id=\"youtube-post-at\"", html, StringComparison.Ordinal);
+        var wanted = DateTimeOffset.UtcNow.AddHours(1);
+        var iso = wanted.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        using var accepted = await PostVideoAsync(setup, account.AccountId, visibility: "scheduled", publishAt: iso);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        using var posted = JsonDocument.Parse(await accepted.Content.ReadAsStringAsync());
+        var publicationId = posted.RootElement.GetProperty("publicationIds")[0].GetGuid();
+        using var detail = JsonDocument.Parse(await setup.Client.GetStringAsync($"/api/publications/{publicationId}"));
+        Assert.Equal(DateTimeOffset.Parse(iso, System.Globalization.CultureInfo.InvariantCulture), detail.RootElement.GetProperty("nativePublishAt").GetDateTimeOffset());
+        Assert.Equal("Immediate", detail.RootElement.GetProperty("summary").GetProperty("scheduleMode").GetString());
+        foreach (var input in new (string Visibility, string? Time)[] { ("scheduled", null), ("scheduled", "2001-01-01T00:00:00.000Z"), ("private", iso), ("public", null) })
+        {
+            using var rejected = await PostVideoAsync(setup, account.AccountId, visibility: input.Visibility, publishAt: input.Time);
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        }
+    }
+
     private static async Task<HttpResponseMessage> PostVideoAsync(GuiTestSetup setup, Guid accountId,
-        bool includeVideo = true, string title = "GUI video title", string? madeForKids = "false", bool acknowledged = true)
+        bool includeVideo = true, string title = "GUI video title", string? madeForKids = "false", bool acknowledged = true,
+        string visibility = "private", string? publishAt = null)
     {
         using var content = new MultipartFormDataContent();
         content.Add(new StringContent(accountId.ToString("D")), "accountId");
@@ -585,7 +614,8 @@ JOIN targets target ON target.post_id=post.id WHERE post.id=$id
         if (madeForKids is not null) content.Add(new StringContent(madeForKids), "madeForKids");
         content.Add(new StringContent("true"), "containsSyntheticMedia");
         content.Add(new StringContent(acknowledged ? "true" : "false"), "uploadNoticeAcknowledged");
-        content.Add(new StringContent("private"), "visibility");
+        content.Add(new StringContent(visibility), "visibility");
+        if (publishAt is not null) content.Add(new StringContent(publishAt), "youtubePublishAt");
         content.Add(new StringContent($"gui-video-{Guid.NewGuid():N}"), "clientRequestId");
         if (includeVideo) content.Add(new ByteArrayContent([0, 0, 0, 0, (byte)'f', (byte)'t', (byte)'y', (byte)'p', 0, 0, 0, 0]),
             "video", "test.mp4");

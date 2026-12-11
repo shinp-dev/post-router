@@ -72,7 +72,12 @@ public sealed class OperationsService(
         if (request.Video.DetectedMime != "video/mp4") throw new ArgumentException("Video must be MP4.");
         if (request.MadeForKids is null) throw new ArgumentException("Made for Kids must be selected.");
         if (!request.UploadNoticeAcknowledged) throw new ArgumentException("YouTube upload notice must be acknowledged.");
-        if (request.Visibility != "private") throw new ArgumentException("GUI video visibility must be private.");
+        var scheduled = request.Visibility == "scheduled";
+        if (request.Visibility != "private" && !scheduled)
+            throw new ArgumentException("GUI video visibility must be private or scheduled.");
+        var publishAt = request.YouTubePublishAt?.ToUniversalTime();
+        if (scheduled ? publishAt is null || publishAt <= timeProvider.GetUtcNow().AddMinutes(5) : publishAt is not null)
+            throw new ArgumentException("A scheduled YouTube video requires a time more than five minutes in the future; private uploads do not accept a time.");
         var accounts = await posts.AccountsAsync(cancellationToken).ConfigureAwait(false);
         var account = accounts.SingleOrDefault(candidate => candidate.Id == request.AccountId)
             ?? throw new KeyNotFoundException("Account not found.");
@@ -82,13 +87,15 @@ public sealed class OperationsService(
             !capability.Visibilities.Contains("private") || capability.OptionsSchema != "youtube-options/v1" ||
             capability.OptionsVersion != 1)
             throw new NotSupportedException("The selected provider does not support private YouTube video.");
-        var target = new TargetIntent(account.Id, account.ProviderKey, "private", capability.OptionsSchema,
-            capability.OptionsVersion, JsonSerializer.Serialize(new
-            {
-                madeForKids = request.MadeForKids.Value,
-                containsSyntheticMedia = request.ContainsSyntheticMedia,
-                uploadNoticeAcknowledged = true,
-            }), account.Alias);
+        var options = new Dictionary<string, object?>
+        {
+            ["madeForKids"] = request.MadeForKids.Value,
+            ["containsSyntheticMedia"] = request.ContainsSyntheticMedia,
+            ["uploadNoticeAcknowledged"] = true,
+        };
+        if (publishAt is not null) options["publishAt"] = publishAt.Value;
+        var target = new TargetIntent(account.Id, account.ProviderKey, scheduled ? "public" : "private", capability.OptionsSchema,
+            capability.OptionsVersion, JsonSerializer.Serialize(options), account.Alias);
         var intent = new CanonicalPostIntent(
             string.IsNullOrWhiteSpace(request.ClientRequestId) ? $"gui-{Guid.NewGuid():N}" : request.ClientRequestId,
             new Content(Guid.NewGuid(), ContentKind.Video, request.Description, request.Title, [request.Video]),
